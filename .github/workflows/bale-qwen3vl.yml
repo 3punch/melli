@@ -1,0 +1,167 @@
+name: Bale + Qwen3-VL (CPU)
+
+# The schedule is evaluated in UTC.  The odd minute avoids the busiest part of
+# the hour; it does not make GitHub's scheduler an exact real-time guarantee.
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      once:
+        description: Drain currently queued updates and exit (useful for testing)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  LLAMA_CPP_BUILD: b13880
+  MODEL_REVISION: f982a07559d4a2f6c8744d840bf6fccab30eea96
+
+concurrency:
+  group: bale-qwen3vl-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  bot:
+    # Default: GitHub-hosted, as requested.  For a production 8B CPU model,
+    # set the repository variable BALE_RUNNER_LABELS to:
+    #   ["self-hosted", "linux", "x64"]
+    # and install a runner on a machine with enough RAM and disk.
+    runs-on: ${{ fromJSON(vars.BALE_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 360
+    steps:
+      - name: Record job start
+        run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check Bale configuration
+        env:
+          BALE_BOT_TOKEN: ${{ secrets.BALE_BOT_TOKEN }}
+        run: |
+          if [[ -z "${BALE_BOT_TOKEN:-}" ]]; then
+            echo "Add the BALE_BOT_TOKEN repository secret before running this workflow" >&2
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Show runner capacity
+        run: |
+          nproc || true
+          free -h || true
+          df -h . || true
+
+      - name: Restore model cache
+        id: model-cache
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          # Do not cache partial .part downloads.
+          path: |
+            .cache/models/*.gguf
+            .cache/llama.cpp
+          key: bale-qwen3vl-cpu-${{ env.LLAMA_CPP_BUILD }}-${{ env.MODEL_REVISION }}
+
+      - name: Install system libraries
+        run: |
+          needs_packages=false
+          if ! command -v curl >/dev/null 2>&1; then needs_packages=true; fi
+          if ! ldconfig -p 2>/dev/null | grep -q 'libgomp.so.1'; then needs_packages=true; fi
+          if [[ ! -f /etc/ssl/certs/ca-certificates.crt ]]; then needs_packages=true; fi
+          if [[ "$needs_packages" == true ]]; then
+            if ! command -v apt-get >/dev/null 2>&1; then
+              echo "Install curl, ca-certificates and libgomp1 on this runner" >&2
+              exit 1
+            fi
+            if [[ $EUID -eq 0 ]]; then
+              apt-get update
+              apt-get install -y --no-install-recommends curl ca-certificates libgomp1
+            elif command -v sudo >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends curl ca-certificates libgomp1
+            else
+              echo "Install curl, ca-certificates and libgomp1 on this runner" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Create Python environment
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements.txt
+
+      - name: Verify Bale bot token
+        env:
+          BALE_BOT_TOKEN: ${{ secrets.BALE_BOT_TOKEN }}
+        run: |
+          .venv/bin/python - <<'PY'
+          import os
+          from bot.bale import BaleClient
+          client = BaleClient(os.environ["BALE_BOT_TOKEN"])
+          me = client.get_me()
+          client.ensure_polling()
+          print("Bale bot connected:", me.get("username") or me.get("first_name") or "unknown")
+          PY
+
+      - name: Run unit tests
+        run: .venv/bin/python -m unittest discover -v
+
+      - name: Download llama.cpp and Qwen3-VL GGUF files
+        run: bash scripts/bootstrap.sh
+
+      - name: Save model cache before the long polling run
+        if: success() && steps.model-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: |
+            .cache/models/*.gguf
+            .cache/llama.cpp
+          key: bale-qwen3vl-cpu-${{ env.LLAMA_CPP_BUILD }}-${{ env.MODEL_REVISION }}
+
+      - name: Run Bale bot
+        env:
+          BALE_BOT_TOKEN: ${{ secrets.BALE_BOT_TOKEN }}
+          BOT_STATE_FILE: state/bale_state.json
+          BOT_ONCE: ${{ inputs.once }}
+          MODEL_PATH: .cache/models/Qwen3VL-8B-Instruct-Q4_K_M.gguf
+          MMPROJ_PATH: .cache/models/mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf
+          LLAMA_SERVER: .cache/llama.cpp/llama-server
+          MODEL_CONTEXT_SIZE: 8192
+          MODEL_IMAGE_MAX_TOKENS: 2048
+          MODEL_MAX_TOKENS: 512
+        run: |
+          # Leave ten minutes for model shutdown, the final update
+          # confirmation, and the state commit before the 360-minute limit.
+          started="${JOB_STARTED:-$(date +%s)}"
+          elapsed=$(( $(date +%s) - started ))
+          run_seconds=$(( 21600 - elapsed - 600 ))
+          if (( run_seconds < 60 )); then
+            run_seconds=60
+          fi
+          .venv/bin/python -m bot.main --run-seconds "$run_seconds"
+
+      - name: Save polling state
+        if: always() && (github.event_name == 'schedule' || github.ref == 'refs/heads/main')
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/bale_state.json
+          if git diff --cached --quiet; then
+            echo "No state change to commit"
+            exit 0
+          fi
+          git commit -m "chore: update Bale bot state [skip ci]"
+          git push origin "HEAD:${GITHUB_REF#refs/heads/}"

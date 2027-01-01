@@ -1,0 +1,14 @@
+# Downloaded models, binaries, and local Python environments
+.cache/
+.venv/
+.run/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Temporary state writes (the tracked state JSON is intentional)
+state/.*.tmp
